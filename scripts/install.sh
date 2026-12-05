@@ -11,7 +11,8 @@ fi
 export PKG_KREW_PLUGINS_LIST="konfig,virt"
 
 apt_config=$(mktemp)
-trap 'rm -f "$apt_config"' EXIT
+pkg_manager=$(mktemp)
+trap 'rm -f "$apt_config" "$pkg_manager"' EXIT
 cat >"$apt_config" <<'EOF'
 Acquire::ForceIPv4 "true";
 Acquire::Retries "5";
@@ -19,8 +20,9 @@ EOF
 
 for attempt in 1 2 3; do
     if curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 \
-        https://raw.githubusercontent.com/electrocucaracha/pkg-mgr_scripts/master/install.sh |
-        APT_CONFIG="$apt_config" PKG_COMMANDS_LIST="kind,kubectl,helm" PKG="docker unzip" bash; then
+        -o "$pkg_manager" https://raw.githubusercontent.com/electrocucaracha/pkg-mgr_scripts/master/install.sh &&
+        APT_CONFIG="$apt_config" PKG_COMMANDS_LIST="" PKG="unzip" bash "$pkg_manager" &&
+        APT_CONFIG="$apt_config" PKG_COMMANDS_LIST="kind,kubectl,helm" PKG="docker" bash "$pkg_manager"; then
         break
     fi
     if [[ $attempt == 3 ]]; then

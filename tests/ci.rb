@@ -29,8 +29,8 @@ class CiInfrastructureTest < Minitest::Test
   end
 
   def test_tekton_config_supplies_v082_required_fields_without_changing_pruning
-    patch = manifest('scripts/resources/ci/tekton/kustomization.yaml').dig('patches', 0, 'patch')
-    spec = YAML.safe_load(patch).fetch('spec')
+    patch = YAML.safe_load(manifest('scripts/resources/ci/tekton/kustomization.yaml').dig('patches', 0, 'patch'))
+    spec = patch.fetch('spec')
     assert_equal false, spec.dig('pruner', 'disabled')
     assert_equal true, spec.dig('tektonpruner', 'disabled')
     assert_equal({}, spec.dig('tektonpruner', 'global-config'))
@@ -40,6 +40,7 @@ class CiInfrastructureTest < Minitest::Test
       'multi-cluster-disabled' => true,
       'multi-cluster-role' => 'Hub'
     }, spec.fetch('scheduler'))
+    assert_equal '1', patch.dig('metadata', 'annotations', 'argocd.argoproj.io/sync-wave')
   end
 
   def test_kubevirt_smoke_asserts_running_phase_instead_of_exact_conditions_array
@@ -48,24 +49,34 @@ class CiInfrastructureTest < Minitest::Test
     refute assertion.dig('status').key?('conditions')
   end
 
-  def test_installer_includes_unzip_for_helm_plugin_installation
-    assert_includes File.read(File.join(ROOT, 'scripts/install.sh')), 'PKG="docker unzip"'
-  end
-
-  def test_installer_retries_package_download_failures
+  def test_installer_retries_and_installs_unzip_before_helm
     Dir.mktmpdir do |directory|
       bin = File.join(directory, 'bin')
       FileUtils.mkdir_p(bin)
       File.write(File.join(bin, 'curl'), <<~BASH)
         #!/bin/bash
-        cat <<'SCRIPT'
-        attempt_file=${INSTALL_ATTEMPT_FILE:?}
-        attempt=$(($(cat "$attempt_file" 2>/dev/null || echo 0) + 1))
-        printf '%s' "$attempt" > "$attempt_file"
+        while (($#)); do
+          if [[ $1 == -o ]]; then
+            package_script=$2
+            break
+          fi
+          shift
+        done
+        cat > "$package_script" <<'SCRIPT'
         [[ -f ${APT_CONFIG:?} ]]
         grep -q 'Acquire::ForceIPv4 "true"' "$APT_CONFIG"
         grep -q 'Acquire::Retries "5"' "$APT_CONFIG"
-        [[ $attempt -gt 1 ]]
+        printf '%s %s\\n' "$PKG" "${PKG_COMMANDS_LIST:-}" >> "${PACKAGE_INSTALLS_FILE:?}"
+        if [[ $PKG == unzip ]]; then
+          attempt_file=${INSTALL_ATTEMPT_FILE:?}
+          attempt=$(($(cat "$attempt_file" 2>/dev/null || echo 0) + 1))
+          printf '%s' "$attempt" > "$attempt_file"
+          [[ $attempt -gt 1 ]] || exit 1
+          touch "${UNZIP_INSTALLED_FILE:?}"
+        else
+          [[ $PKG == docker && ${PKG_COMMANDS_LIST:-} == kind,kubectl,helm ]]
+          [[ -f ${UNZIP_INSTALLED_FILE:?} ]]
+        fi
         SCRIPT
       BASH
       File.write(File.join(bin, 'argocd'), "#!/bin/sh\nexit 0\n")
@@ -73,13 +84,17 @@ class CiInfrastructureTest < Minitest::Test
       FileUtils.chmod(0o755, Dir[File.join(bin, '*')])
 
       attempts = File.join(directory, 'attempts')
+      installs = File.join(directory, 'installs')
+      unzip_installed = File.join(directory, 'unzip-installed')
       output, errors, result = Open3.capture3(
-        { 'PATH' => "#{bin}:#{ENV.fetch('PATH')}", 'INSTALL_ATTEMPT_FILE' => attempts },
+        { 'PATH' => "#{bin}:#{ENV.fetch('PATH')}", 'INSTALL_ATTEMPT_FILE' => attempts,
+          'PACKAGE_INSTALLS_FILE' => installs, 'UNZIP_INSTALLED_FILE' => unzip_installed },
         'bash', File.join(ROOT, 'scripts/install.sh')
       )
 
       assert result.success?, errors
       assert_equal '2', File.read(attempts)
+      assert_equal ["unzip \n", "unzip \n", "docker kind,kubectl,helm\n"], File.readlines(installs)
       assert_includes errors, 'Package installation attempt 1/3 failed; retrying'
     end
   end
@@ -92,6 +107,7 @@ class CiInfrastructureTest < Minitest::Test
     prepare = steps.find { |step| step['name'] == 'Prepare upgrade harness compatibility' }
     assert_equal "matrix.scenario == 'upgrade'", prepare['if']
     assert_includes prepare['run'], 'git show "${PR_HEAD_SHA}:scripts/_utils.sh" > scripts/_utils.sh'
+    assert_includes prepare['run'], 'git show "${PR_HEAD_SHA}:scripts/install.sh" > scripts/install.sh'
     assert_includes prepare['run'], 'mkdir -p scripts/resources/overcloud'
     bootstrap = steps.index { |step| step['name'] == 'Provision nested AIO VM' }
     assert_operator steps.index(prepare), :<, bootstrap
@@ -100,6 +116,11 @@ class CiInfrastructureTest < Minitest::Test
     assert_includes diagnostics['run'], '-n kubean-system get jobs,pods -o wide'
     assert_includes diagnostics['run'], '-n kubean-system get events'
     assert_includes diagnostics['run'], 'argocd-application-controller'
+
+    vm_status = steps.find { |step| step['name'] == 'Report AIO VM status' }
+    assert_includes vm_status['run'], 'vagrant box list'
+    guest_logs = steps.find { |step| step['name'] == 'Report AIO guest logs' }
+    %w[lsblk pvs vgs lvs].each { |command| assert_includes guest_logs['run'], "sudo #{command}" }
 
     cleanup = steps.find { |step| step['name'] == 'Clean up lab resources' }
     assert_includes cleanup['run'], 'command -v kind'
@@ -133,6 +154,37 @@ class CiInfrastructureTest < Minitest::Test
     assert_includes errors, '--kubeconfig /tmp/kubeconfig.yml describe pod/topolvm-lvmd-0 -n topolvm-system'
     assert_includes errors, '--kubeconfig /tmp/kubeconfig.yml logs pod/topolvm-lvmd-0 -n topolvm-system --all-containers=true --tail=100 --timestamps'
     assert_includes errors, '--kubeconfig /tmp/kubeconfig.yml logs pod/topolvm-lvmd-0 -n topolvm-system --all-containers=true --previous --tail=100 --timestamps'
+  end
+
+  def test_kuttl_failure_dumps_current_and_previous_logs_for_unhealthy_pods
+    Dir.mktmpdir do |directory|
+      bin = File.join(directory, 'bin')
+      FileUtils.mkdir_p(bin)
+      kubectl = File.join(bin, 'kubectl')
+      File.write(kubectl, <<~BASH)
+        #!/bin/bash
+        printf '%s\\n' "$*" >> "${KUBECTL_CALLS:?}"
+        if [[ "$1" == kuttl ]]; then exit 1; fi
+        if [[ "$1" == get && "$2" == pods && "$*" == *--no-headers* ]]; then
+          printf 'topolvm-system topolvm-lvmd-0 0/1 CrashLoopBackOff 3 2m\\n'
+        fi
+        if [[ "$1" == logs ]]; then printf 'container log output\\n'; fi
+      BASH
+      FileUtils.chmod(0o755, kubectl)
+      calls = File.join(directory, 'kubectl-calls')
+      output, errors, result = Open3.capture3(
+        { 'PATH' => "#{bin}:#{ENV.fetch('PATH')}", 'INFRA_COMPONENTS' => 'topolvm',
+          'KUBECTL_CALLS' => calls },
+        'bash', File.join(ROOT, 'ci/validate_components.sh')
+      )
+
+      assert_equal 1, result.exitstatus
+      assert_includes output, 'container log output'
+      kubectl_calls = File.read(calls)
+      assert_includes kubectl_calls, 'logs -n topolvm-system topolvm-lvmd-0 --all-containers=true --tail=100 --timestamps'
+      assert_includes kubectl_calls, 'logs -n topolvm-system topolvm-lvmd-0 --all-containers=true --previous --tail=100 --timestamps'
+      assert_includes errors, 'Cluster state after topolvm KUTTL failure'
+    end
   end
 
   def test_inventory_contains_each_nodes_roles

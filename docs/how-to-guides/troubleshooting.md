@@ -32,6 +32,16 @@ configures apt to retry downloads over IPv4; if retries still fail, verify the
 runner's DNS and outbound access to the package and container registries named
 in the error.
 
+## VirtualBox Cannot Import The Jammy Box
+
+`VERR_VD_VMDK_INVALID_FORMAT` and `VERR_ZIP_CORRUPTED` during `vagrant up`
+indicate that VirtualBox could not read the cached Jammy box disk. Check the
+reported box version and `vagrant box list`; repeated failures on separate
+runners point to the published box artifact, not a component manifest.
+Publish a corrected VirtualBox box version before updating the Jammy pin in
+`distros_supported.yml`. Retrying the same artifact or selecting a version that
+is not published will not repair it.
+
 ## Argo CD Cannot Find A Git Path Or Revision
 
 ```bash
@@ -82,6 +92,18 @@ Confirm each eligible worker has the `csi-vgs` volume group and free space.
 From the host, `vagrant ssh compute01 -- 'sudo vgs'`
 inspects the default first worker.
 Use your actual node name if you changed the topology.
+
+For CI failures where PVCs remain Pending or TopoLVM pods restart, inspect the
+guest's block devices and volume group from the Vagrant host, then inspect the
+previous container logs:
+
+```bash
+vagrant ssh aio -- 'sudo lsblk -f; sudo pvs; sudo vgs; sudo lvs -a -o +devices'
+kubectl --kubeconfig /tmp/kubeconfig.yml logs -n topolvm-system statefulset/topolvm-lvmd \
+  --all-containers=true --previous --tail=100 --timestamps
+kubectl --kubeconfig /tmp/kubeconfig.yml logs -n topolvm-system daemonset/topolvm-node \
+  --all-containers=true --previous --tail=100 --timestamps
+```
 
 `WaitForFirstConsumer` deliberately delays volume binding until a consuming workload
 can be scheduled.
