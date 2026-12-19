@@ -93,7 +93,22 @@ jobs:
           fetch-depth: ${{ matrix.scenario == 'upgrade' && 0 || 1 }}
       - name: Prepare upgrade harness compatibility
         if: matrix.scenario == 'upgrade'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
+          if git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+            echo "PR head $PR_HEAD_SHA is already available"
+          else
+            echo "Fetching PR head $PR_HEAD_SHA"
+            if git fetch --no-tags origin "$PR_HEAD_SHA"; then
+              echo "Fetched PR head by commit SHA"
+            else
+              echo "Direct fetch failed; trying refs/pull/${PR_NUMBER}/head"
+              git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+            fi
+          fi
+          resolved_sha=$(git rev-parse "${PR_HEAD_SHA}^{commit}")
+          echo "Using PR head commit $resolved_sha for upgrade compatibility files"
           if [[ ! -f scripts/_utils.sh ]]; then
             git show "${PR_HEAD_SHA}:scripts/_utils.sh" > scripts/_utils.sh
           fi
@@ -125,12 +140,7 @@ jobs:
         working-directory: ci
         env:
           INFRA_REVISION: ${{ github.event.pull_request.head.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          if ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
-            git fetch --no-tags origin "$PR_HEAD_SHA" ||
-              git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
-          fi
           git checkout --detach "$PR_HEAD_SHA"
           echo "Upgrading to PR head revision $(git rev-parse HEAD)"
           PROVISION_PHASES=configure ./provision_installer.sh
@@ -198,7 +208,11 @@ jobs:
           kind_bin=$(command -v kind || true)
           docker_bin=$(command -v docker || true)
           echo "::notice::Cleaning up lab resources (kind=${kind_bin:-missing}, docker=${docker_bin:-missing})"
-          sudo -n -H --preserve-env=VAGRANT_DEFAULT_PROVIDER,HOST_INSTALLER vagrant destroy -f aio || result=1
+          if sudo -n test -f .vagrant/machines/aio/virtualbox/id; then
+              sudo -n -H --preserve-env=VAGRANT_DEFAULT_PROVIDER,HOST_INSTALLER vagrant destroy -f aio || result=1
+          else
+              echo "::notice::No AIO VM state found; skipping Vagrant destroy"
+          fi
           if [[ -n $kind_bin ]]; then
               sudo -n "$kind_bin" delete cluster --name in-cluster || result=1
           else

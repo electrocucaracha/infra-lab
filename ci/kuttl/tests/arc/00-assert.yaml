@@ -7,6 +7,4 @@ kind: Deployment
 metadata:
   namespace: arc-system
 status:
-  conditions:
-    - type: Available
-      status: "True"
+  availableReplicas: 1

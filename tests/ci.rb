@@ -106,6 +106,9 @@ class CiInfrastructureTest < Minitest::Test
 
     prepare = steps.find { |step| step['name'] == 'Prepare upgrade harness compatibility' }
     assert_equal "matrix.scenario == 'upgrade'", prepare['if']
+    assert_includes prepare.dig('env', 'PR_NUMBER'), 'pull_request.number'
+    assert_includes prepare['run'], 'git fetch --no-tags origin "$PR_HEAD_SHA"'
+    assert_operator prepare['run'].index('git fetch'), :<, prepare['run'].index('git show "${PR_HEAD_SHA}:scripts/install.sh"')
     assert_includes prepare['run'], 'git show "${PR_HEAD_SHA}:scripts/_utils.sh" > scripts/_utils.sh'
     assert_includes prepare['run'], 'git show "${PR_HEAD_SHA}:scripts/install.sh" > scripts/install.sh'
     assert_includes prepare['run'], 'mkdir -p scripts/resources/overcloud'
@@ -125,6 +128,80 @@ class CiInfrastructureTest < Minitest::Test
     cleanup = steps.find { |step| step['name'] == 'Clean up lab resources' }
     assert_includes cleanup['run'], 'command -v kind'
     assert_includes cleanup['run'], 'sudo -n "$kind_bin" delete cluster --name in-cluster'
+    assert_includes cleanup['run'], 'No AIO VM state found; skipping Vagrant destroy'
+  end
+
+  def test_upgrade_preparation_fetches_missing_pr_head_from_pull_ref
+    git_path = ENV.fetch('PATH').split(File::PATH_SEPARATOR).map { |path| File.join(path, 'git') }
+      .find { |path| File.file?(path) && File.executable?(path) }
+    refute_nil git_path
+
+    Dir.mktmpdir do |directory|
+      remote = File.join(directory, 'remote.git')
+      source = File.join(directory, 'source')
+      checkout = File.join(directory, 'checkout')
+      bin = File.join(directory, 'bin')
+      FileUtils.mkdir_p([source, checkout, bin])
+
+      run_git = lambda do |path, *args|
+        output, errors, result = Open3.capture3(git_path, *args, chdir: path)
+        assert result.success?, "#{args.join(' ')} failed: #{errors}"
+        output.strip
+      end
+
+      run_git.call(directory, 'init', '--bare', remote)
+      run_git.call(source, 'init')
+      run_git.call(source, 'config', 'user.name', 'CI test')
+      run_git.call(source, 'config', 'user.email', 'ci@example.invalid')
+      run_git.call(source, 'config', 'commit.gpgsign', 'false')
+      FileUtils.mkdir_p(File.join(source, 'scripts'))
+      File.write(File.join(source, 'scripts/base.txt'), "base\n")
+      run_git.call(source, 'add', '.')
+      run_git.call(source, 'commit', '-m', 'base')
+      run_git.call(source, 'remote', 'add', 'origin', remote)
+      run_git.call(source, 'push', 'origin', 'HEAD:refs/heads/base')
+      File.write(File.join(source, 'scripts/_utils.sh'), "PR compatibility utils\n")
+      File.write(File.join(source, 'scripts/install.sh'), "PR installer\n")
+      run_git.call(source, 'add', '.')
+      run_git.call(source, 'commit', '-m', 'PR head')
+      pr_head = run_git.call(source, 'rev-parse', 'HEAD')
+      run_git.call(source, 'push', 'origin', 'HEAD:refs/heads/pr-head')
+      run_git.call(directory, '--git-dir', remote, 'update-ref', 'refs/pull/42/head', pr_head)
+
+      run_git.call(checkout, 'init')
+      run_git.call(checkout, 'remote', 'add', 'origin', remote)
+      run_git.call(checkout, 'fetch', '--depth=1', 'origin', 'refs/heads/base')
+      run_git.call(checkout, 'checkout', '--detach', 'FETCH_HEAD')
+
+      wrapper = File.join(bin, 'git')
+      File.write(wrapper, <<~BASH)
+        #!/bin/bash
+        printf '%s\\n' "$*" >> "${GIT_COMMAND_LOG:?}"
+        if [[ "$1" == fetch && "$*" == *"${PR_HEAD_SHA:?}"* && "$*" != *refs/pull/* ]]; then
+          echo 'Simulated direct-SHA fetch failure' >&2
+          exit 1
+        fi
+        exec #{Shellwords.escape(git_path)} "$@"
+      BASH
+      FileUtils.chmod(0o755, wrapper)
+
+      workflow_steps = manifest('.github/workflows/on-demand.yml').dig('jobs', 'validate', 'steps')
+      prepare = workflow_steps.find { |step| step['name'] == 'Prepare upgrade harness compatibility' }
+      command_log = File.join(directory, 'git-commands')
+      output, errors, result = Open3.capture3(
+        { 'PATH' => "#{bin}:#{ENV.fetch('PATH')}", 'PR_HEAD_SHA' => pr_head,
+          'PR_NUMBER' => '42', 'GIT_COMMAND_LOG' => command_log },
+        'bash', '-e', '-c', prepare.fetch('run'), chdir: checkout
+      )
+
+      assert result.success?, errors
+      assert_includes output, 'Direct fetch failed; trying refs/pull/42/head'
+      assert_includes output, "Using PR head commit #{pr_head}"
+      assert_equal "PR compatibility utils\n", File.read(File.join(checkout, 'scripts/_utils.sh'))
+      assert_equal "PR installer\n", File.read(File.join(checkout, 'scripts/install.sh'))
+      assert File.directory?(File.join(checkout, 'scripts/resources/overcloud'))
+      assert_includes File.read(command_log), "fetch --no-tags origin refs/pull/42/head"
+    end
   end
 
   def test_argo_app_diagnostics_include_failed_pod_logs
@@ -249,6 +326,9 @@ class CiInfrastructureTest < Minitest::Test
   def test_kuttl_arc_checks_every_rollout_and_propagates_failures
     command = manifest('ci/kuttl/tests/arc/00-smoke.yaml').fetch('commands').first
     assert_equal(-1, command['timeout'])
+    assertion = YAML.load_stream(File.read(File.join(ROOT, 'ci/kuttl/tests/arc/00-assert.yaml'))).last
+    assert_equal 1, assertion.dig('status', 'availableReplicas')
+    refute assertion.dig('status').key?('conditions')
     %w[success empty list-failure rollout-failure].each do |scenario|
       script = <<~BASH
         function kubectl {
